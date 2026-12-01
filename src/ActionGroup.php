@@ -18,6 +18,7 @@ use Sylament\Actions\Concerns\HasLabel;
 use Sylament\Actions\Concerns\HasSize;
 use Sylament\Actions\Concerns\InteractsWithRecord;
 use Sylament\Actions\Contracts\InteractsWithActions;
+use Sylament\Actions\Twig\ActionsIconAlias;
 use Sylament\Schemas\Components\Component;
 use Sylament\Schemas\Components\Concerns\CanAccessProperties;
 use Sylament\Schemas\Schema;
@@ -25,6 +26,7 @@ use Sylament\Schemas\State\Get;
 use Sylament\Support\Components\Concerns\HasColor;
 use Sylament\Support\Components\Concerns\HasExtraAttributes;
 use Sylament\Support\Components\Concerns\HasIcon;
+use Sylament\Support\Components\Concerns\HasIconManager;
 use Sylament\Support\Components\Concerns\HasIconSize;
 use Sylament\Support\Components\Concerns\HasTooltip;
 use Sylament\Support\Components\ViewComponent;
@@ -52,6 +54,7 @@ class ActionGroup extends ViewComponent
     use HasExtraAttributes;
     use HasGroupedIcon;
     use HasIcon;
+    use HasIconManager;
     use HasIconSize;
     use HasLabel;
     use HasSize;
@@ -70,7 +73,7 @@ class ActionGroup extends ViewComponent
 
     protected string $evaluationIdentifier = 'group';
 
-    protected string|Closure|null $template = '@SylamentActions/partials/ActionGroup/index.html.twig';
+    protected string $template = '@SylamentActions/partials/ActionGroup/index.html.twig';
 
     /**
      * @var array<Action|ActionGroup>
@@ -112,6 +115,11 @@ class ActionGroup extends ViewComponent
         $this->defaultTriggerTemplate(static::ICON_BUTTON_TEMPLATE);
     }
 
+    public function getDefaultIcon(): string|BackedEnum|Markup
+    {
+        return $this->resolveIcon(ActionsIconAlias::ACTION_GROUP, static::DEFAULT_ICON);
+    }
+
     /**
      * @param array<Action|ActionGroup> $actions
      */
@@ -138,6 +146,8 @@ class ActionGroup extends ViewComponent
     }
 
     /**
+     * @internal
+     *
      * @param array<Action|ActionGroup> $actions
      * @return array<Action|ActionGroup>
      */
@@ -373,7 +383,7 @@ class ActionGroup extends ViewComponent
             return $this->getTranslator()->trans($label);
         }
 
-        return $this->translateText($label);
+        return $this->translateText($this->renderTemplate($label));
     }
 
     /**
@@ -502,11 +512,14 @@ class ActionGroup extends ViewComponent
             'record' => ClosureParameter::make($this->getRecord()),
             'recordClass' => ClosureParameter::make($this->getRecordClass()),
             'liveComponent' => ClosureParameter::make($this->getLiveComponent()),
+            'mountedActions' => ClosureParameter::make($this->getLiveComponent()->getMountedActions()),
             'schema' => ClosureParameter::make($this->getSchemaContainer()),
             'schemaComponent', 'component' => ClosureParameter::make($this->getSchemaComponent()),
+            'schemaOperation', 'context', 'operation' => ClosureParameter::make($this->getSchemaContainer()?->getOperation() ?? $this->getSchemaComponent()?->getContainer()->getOperation()),
             'schemaGet', 'get' => ClosureParameter::make($this->getSchemaComponentOrFail()->makeGetUtility()),
             'schemaComponentState', 'state' => ClosureParameter::make($this->getSchemaComponentState()),
             'schemaState' => ClosureParameter::make($this->getSchemaState()),
+            'table' => ClosureParameter::make($this->getTable()),
             default => parent::resolveDefaultClosureDependencyForEvaluationByName($parameterName),
         };
     }

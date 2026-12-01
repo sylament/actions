@@ -57,6 +57,7 @@ use Sylament\Schemas\State\Set;
 use Sylament\Support\Components\Concerns\HasColor;
 use Sylament\Support\Components\Concerns\HasExtraAttributes;
 use Sylament\Support\Components\Concerns\HasIcon;
+use Sylament\Support\Components\Concerns\HasIconManager;
 use Sylament\Support\Components\Concerns\HasIconPosition;
 use Sylament\Support\Components\Concerns\HasIconSize;
 use Sylament\Support\Components\Concerns\HasTooltip;
@@ -110,6 +111,7 @@ class Action extends ViewComponent
     use HasExtraModalWindowAttributes;
     use HasGroupedIcon;
     use HasIcon;
+    use HasIconManager;
     use HasIconPosition;
     use HasIconSize;
     use HasLabel;
@@ -653,6 +655,8 @@ class Action extends ViewComponent
             'data' => ClosureParameter::make($this->getData()),
             'liveComponent' => ClosureParameter::make($this->getLiveComponent()),
             'table' => ClosureParameter::make($this->getTable()),
+            'mountedActions' => ClosureParameter::make($this->getLiveComponent()->getMountedActions()),
+            'schemaOperation', 'context', 'operation' => ClosureParameter::make($this->getSchemaContainer()?->getOperation() ?? $this->getSchemaComponent()?->getContainer()->getOperation()),
             'records', 'selectedRecords' => $this->hasCanAccessSelectedRecords()
                 ? ClosureParameter::make($this->getSelectedRecords())
                 : parent::resolveDefaultClosureDependencyForEvaluationByName($parameterName),

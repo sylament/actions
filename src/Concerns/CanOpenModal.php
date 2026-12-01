@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Sylament\Actions\Concerns;
 
+use BackedEnum;
 use Closure;
 use Sylament\Actions\Action;
 use Sylament\Actions\ActionGroup;
+use Sylament\Actions\Twig\ActionsIconAlias;
 use Sylament\Support\Enums\Alignment;
 use Sylament\Support\Enums\SlideOverPosition;
+use Sylament\Support\Twig\Template;
 use Symfony\Component\Translation\TranslatableMessage;
 use Symfony\Contracts\Translation\TranslatableInterface;
 use Twig\Markup;
@@ -56,15 +59,15 @@ trait CanOpenModal
 
     protected Action|bool|Closure|null $modalSubmitAction = null;
 
-    protected string|Markup|TranslatableInterface|Closure|null $modalHeading = null;
+    protected string|Markup|Template|TranslatableInterface|Closure|null $modalHeading = null;
 
-    protected string|Markup|TranslatableInterface|Closure|null $modalDescription = null;
+    protected string|Markup|Template|TranslatableInterface|Closure|null $modalDescription = null;
 
-    protected Markup|Closure|null $modalContent = null;
+    protected Markup|Template|Closure|null $modalContent = null;
 
-    protected Markup|Closure|null $modalContentFooter = null;
+    protected Markup|Template|Closure|null $modalContentFooter = null;
 
-    protected string|Closure|null $modalIcon = null;
+    protected string|BackedEnum|Markup|Closure|null $modalIcon = null;
 
     /**
      * @var string|array<string>|Closure|null
@@ -113,14 +116,14 @@ trait CanOpenModal
         return $this;
     }
 
-    public function modalHeading(string|Markup|TranslatableInterface|Closure|null $heading = null): static
+    public function modalHeading(string|Markup|Template|TranslatableInterface|Closure|null $heading = null): static
     {
         $this->modalHeading = $heading;
 
         return $this;
     }
 
-    public function modalDescription(string|Markup|TranslatableInterface|Closure|null $description = null): static
+    public function modalDescription(string|Markup|Template|TranslatableInterface|Closure|null $description = null): static
     {
         $this->modalDescription = $description;
 
@@ -174,21 +177,21 @@ trait CanOpenModal
         return $this;
     }
 
-    public function modalContent(Markup|Closure|null $content = null): static
+    public function modalContent(Markup|Template|Closure|null $content = null): static
     {
         $this->modalContent = $content;
 
         return $this;
     }
 
-    public function modalContentFooter(Markup|Closure|null $footer = null): static
+    public function modalContentFooter(Markup|Template|Closure|null $footer = null): static
     {
         $this->modalContentFooter = $footer;
 
         return $this;
     }
 
-    public function modalIcon(string|Closure|null $icon = null): static
+    public function modalIcon(string|BackedEnum|Markup|Closure|null $icon = null): static
     {
         $this->modalIcon = $icon;
 
@@ -349,7 +352,7 @@ trait CanOpenModal
 
     public function getCustomModalHeading(): string|Markup|null
     {
-        return $this->translateText($this->evaluate($this->modalHeading));
+        return $this->translateText($this->renderTemplate($this->evaluate($this->modalHeading)));
     }
 
     public function hasCustomModalHeading(): bool
@@ -364,7 +367,7 @@ trait CanOpenModal
 
     public function getModalDescription(): string|Markup|null
     {
-        if (filled($description = $this->translateText($this->evaluate($this->modalDescription)))) {
+        if (filled($description = $this->translateText($this->renderTemplate($this->evaluate($this->modalDescription))))) {
             return $description;
         }
 
@@ -382,12 +385,12 @@ trait CanOpenModal
 
     public function getModalContent(): ?Markup
     {
-        return $this->evaluate($this->modalContent);
+        return $this->renderTemplate($this->evaluate($this->modalContent));
     }
 
     public function getModalContentFooter(): ?Markup
     {
-        return $this->evaluate($this->modalContentFooter);
+        return $this->renderTemplate($this->evaluate($this->modalContentFooter));
     }
 
     public function hasModalContent(): bool
@@ -600,14 +603,14 @@ trait CanOpenModal
             ->color('gray');
     }
 
-    public function getModalIcon(): ?string
+    public function getModalIcon(): string|BackedEnum|Markup|null
     {
         if (filled($icon = $this->evaluate($this->modalIcon))) {
             return $icon;
         }
 
         if ($this->isConfirmationRequired()) {
-            return 'heroicons:exclamation-triangle';
+            return $this->resolveIcon(ActionsIconAlias::MODAL_CONFIRMATION, 'heroicons:exclamation-triangle');
         }
 
         return null;

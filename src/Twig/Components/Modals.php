@@ -48,4 +48,16 @@ class Modals
 
         throw new LogicException(sprintf('<twig:SylamentActions:Modals /> found no action host to render: place it inside a live component implementing "%s", or pass the host explicitly with :liveComponent="this".', InteractsWithActions::class));
     }
+
+    /**
+     * The action modal's render-hook scope, the host's class, as Filament's modal view passes `static::class`.
+     *
+     * @internal
+     *
+     * @return class-string<InteractsWithActions>
+     */
+    public function getLiveComponentClass(): string
+    {
+        return $this->getLiveComponent()::class;
+    }
 }

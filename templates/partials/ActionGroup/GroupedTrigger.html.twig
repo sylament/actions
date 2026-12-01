@@ -1,6 +1,12 @@
 {% set extraAttributes = group.getExtraAttributeBag.toScalarAttributes %}
-{% set rootClasses = classes('sy-ac', extraAttributes.class ?? null) %}
+{% set rootClasses = sy_classes('sy-ac', extraAttributes.class ?? null) %}
 {% set extraAttributes = extraAttributes|filter((value, name) => name != 'class') %}
+
+{% set label %}
+    {%- block action_group_label -%}
+        {{- group.getLabel -}}
+    {%- endblock action_group_label -%}
+{% endset %}
 
 <twig:SylamentSupport:DropdownItem
     :class="rootClasses"
@@ -9,4 +15,4 @@
     :color="group.getColor"
     {{ ...(group.getTooltip ? {title: group.getTooltip} : {}) }}
     {{ ...extraAttributes }}
->{{- group.getLabel -}}</twig:SylamentSupport:DropdownItem>
+>{{- label -}}</twig:SylamentSupport:DropdownItem>

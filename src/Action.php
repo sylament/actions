@@ -8,6 +8,7 @@ use BackedEnum;
 use Closure;
 use Doctrine\ORM\QueryBuilder;
 use Doctrine\Persistence\ObjectManager;
+use LogicException;
 use ReflectionClass;
 use Sylament\Actions\Concerns\BelongsToGroup;
 use Sylament\Actions\Concerns\BelongsToLiveComponent;
@@ -43,6 +44,7 @@ use Sylament\Actions\Concerns\HasName;
 use Sylament\Actions\Concerns\HasParentActions;
 use Sylament\Actions\Concerns\HasSchema;
 use Sylament\Actions\Concerns\HasSize;
+use Sylament\Actions\Concerns\HasTableIcon;
 use Sylament\Actions\Concerns\HasWizard;
 use Sylament\Actions\Concerns\InteractsWithRecord;
 use Sylament\Actions\Concerns\InteractsWithSelectedRecords;
@@ -71,6 +73,7 @@ use Sylament\Support\Exceptions\Cancel;
 use Sylament\Support\Exceptions\Halt;
 use Sylament\Tables\Contracts\InteractsWithTable;
 use Sylament\Tables\Table;
+use Twig\Environment;
 use Twig\Markup;
 
 use function Sylament\Support\filled;
@@ -121,6 +124,7 @@ class Action extends ViewComponent
     use HasParentActions;
     use HasSchema;
     use HasSize;
+    use HasTableIcon;
     use HasTooltip;
     use HasWizard;
     use InteractsWithRecord;
@@ -148,6 +152,11 @@ class Action extends ViewComponent
 
     protected ?Action $parentAction = null;
 
+    /**
+     * @internal memo: configure() has returned, so a call on the action is the developer's own
+     */
+    protected bool $isConfigured = false;
+
     public static function getDefaultName(): ?string
     {
         return null;
@@ -164,11 +173,42 @@ class Action extends ViewComponent
         return $action;
     }
 
+    public function configure(): static
+    {
+        parent::configure();
+
+        $this->isConfigured = true;
+
+        return $this;
+    }
+
+    public function render(Environment $twig): ?string
+    {
+        $this->refuseConfirmationOfLink();
+
+        return parent::render($twig);
+    }
+
+    /**
+     * @internal the refusal both `render()` and `toArray()` run, because a notification renders an action rebuilt from its array
+     */
+    protected function refuseConfirmationOfLink(): void
+    {
+        if ($this->hasUrl() && $this->isConfirmationRequiredByCaller() && !$this->hasCustomModalPresence()) {
+            throw new LogicException(sprintf(
+                'The action [%s] has a url(), so its requiresConfirmation() never shows: a link navigates without opening a modal. Drop requiresConfirmation(), or drop url() and redirect after the confirmation with successRedirectUrl().',
+                $this->getName(),
+            ));
+        }
+    }
+
     /**
      * @return array<string, mixed>
      */
     public function toArray(): array
     {
+        $this->refuseConfirmationOfLink();
+
         $icon = $this->getIcon();
 
         if ($icon instanceof BackedEnum && !$icon instanceof ScalableIcon) {
@@ -682,7 +722,7 @@ class Action extends ViewComponent
             Get::class => ClosureParameter::make($this->getSchemaComponentOrFail()->makeGetUtility()->skipComponentsChildSchemasWhileSearching(false)),
             Table::class => ClosureParameter::make($this->getTable()),
             Set::class => ClosureParameter::make($this->getSchemaComponentOrFail()->makeSetUtility()->skipComponentsChildSchemasWhileSearching(false)),
-            default => parent::resolveDefaultClosureDependencyForEvaluationByType($parameterType),
+            default => $this->resolveRecordByType($parameterType) ?? parent::resolveDefaultClosureDependencyForEvaluationByType($parameterType),
         };
     }
 

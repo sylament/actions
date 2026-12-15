@@ -45,6 +45,18 @@ interface InteractsWithActions
 
     public function mountedActionShouldOpenModal(?Action $mountedAction = null): bool;
 
+    /**
+     * Called by the Modals tag when it renders, so a host that mounts a modal action without it fails.
+     *
+     * @internal
+     */
+    public function markActionModalsRendered(): void;
+
+    /**
+     * @internal
+     */
+    public function hasRenderedActionModals(): bool;
+
     public function getMountedModalId(?int $actionNestingIndex = null): string;
 
     public function isMountedActionModalOpen(int $actionNestingIndex): bool;
@@ -59,13 +71,15 @@ interface InteractsWithActions
 
     /**
      * The URL a successful action redirects to when it carries no
-     * `successRedirectUrl()` of its own — null when the host has none.
+     * `successRedirectUrl()` of its own and its closure made no `redirect()`
+     * — null when the host has none.
      */
     public function getDefaultActionSuccessRedirectUrl(Action $action): ?string;
 
     /**
      * The URL a failed action redirects to when it carries no
-     * `failureRedirectUrl()` of its own — null when the host has none.
+     * `failureRedirectUrl()` of its own and its closure made no `redirect()`
+     * — null when the host has none.
      */
     public function getDefaultActionFailureRedirectUrl(Action $action): ?string;
 

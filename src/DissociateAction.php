@@ -24,7 +24,7 @@ class DissociateAction extends Action
 
         $this->label(new TranslatableMessage('dissociate.single.label', [], 'sylament-actions'));
 
-        $this->modalHeading(fn(): TranslatableMessage => ($title = $this->getRecordTitle()) === null
+        $this->modalHeading(static fn(DissociateAction $action): TranslatableMessage => ($title = $action->getRecordTitle()) === null
             ? new TranslatableMessage('dissociate.single.modal.heading_bare', [], 'sylament-actions')
             : new TranslatableMessage('dissociate.single.modal.heading', ['label' => $title], 'sylament-actions'));
 
@@ -40,17 +40,17 @@ class DissociateAction extends Action
 
         $this->modalIcon($this->resolveIcon(ActionsIconAlias::DISSOCIATE_ACTION_MODAL, 'heroicons:x-mark'));
 
-        $this->action(function (): void {
-            $this->process($this->dissociateRecord(...));
+        $this->action(static function (DissociateAction $action): void {
+            $action->process($action->dissociateRecord(...));
 
-            $this->success();
+            $action->success();
         });
     }
 
     /**
      * The default step `using()` replaces: undo the record's membership of the
      * table's relationship and flush. The record arrives typed — the resolver
-     * injects `getRecord()` by name, the `DeleteAction` shape. The reader's three
+     * injects `getRecord()` by name, the `DeleteAction` shape. The reader's four
      * mapping refusals propagate as developer errors rather than a toast.
      */
     private function dissociateRecord(object $record): void

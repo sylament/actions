@@ -56,6 +56,11 @@ trait HasActions
     protected int $mountActionNestingLevel = 0;
 
     /**
+     * @internal
+     */
+    protected bool $hasRenderedActionModals = false;
+
+    /**
      * @var array<string, Action>
      */
     protected array $cachedActions = [];
@@ -116,10 +121,14 @@ trait HasActions
         }
 
         if ($this->resolveRecordUsing === null) {
-            throw new LogicException('An action context supplied a recordKey but the host registered no resolveRecordUsing() callback to resolve it.');
+            return null;
         }
 
-        return ($this->resolveRecordUsing)($recordKey);
+        if (! is_string($recordKey) && ! is_int($recordKey)) {
+            throw new ActionNotResolvableException('The record key must be a string or an integer.');
+        }
+
+        return ($this->resolveRecordUsing)((string) $recordKey);
     }
 
     /**
@@ -145,7 +154,7 @@ trait HasActions
 
             $action = $this->getMountedAction();
 
-            if ($action === null || $action->isDisabled()) {
+            if ($action === null || $action->isDisabled() || (filled($action->getUrl()) && ! $action->isLiveComponentClickHandlerEnabled())) {
                 $this->unmountAction(cancelParentActions: false);
 
                 return null;
@@ -191,9 +200,7 @@ trait HasActions
                 return $result;
             }
 
-            if ($this instanceof InteractsWithSchemas) {
-                $this->clearSchemaValidation('mountedActionSchema' . array_key_last($this->mountedActions));
-            }
+            $this->getActionsSchemaHostOrNull()?->clearSchemaValidation('mountedActionSchema' . array_key_last($this->mountedActions));
 
             $this->dispatchBrowserEvent('sy:open-modal', ['id' => $this->getMountedModalId()]);
 
@@ -519,7 +526,9 @@ trait HasActions
             return null;
         }
 
-        if (! $this instanceof InteractsWithSchemas) {
+        $host = $this->getActionsSchemaHostOrNull();
+
+        if ($host === null) {
             if ($mountedAction->getSchema(Schema::make()) instanceof Schema) {
                 throw new LogicException("Action [{$mountedAction->getName()}] declares a schema but " . static::class . ' is not a schema host — implement ' . InteractsWithSchemas::class . ' and use the ' . HasSchemas::class . ' trait.');
             }
@@ -529,12 +538,12 @@ trait HasActions
 
         $schemaName = "mountedActionSchema{$actionNestingIndex}";
 
-        if ($this->hasCachedSchema($schemaName)) {
-            return $this->getSchema($schemaName);
+        if ($host->hasCachedSchema($schemaName)) {
+            return $host->getSchema($schemaName);
         }
 
-        return $this->cacheSchema($schemaName, $mountedAction->getSchema(
-            $this->makeSchema()
+        return $host->cacheSchema($schemaName, $mountedAction->getSchema(
+            $host->makeSchema()
                 ->record(fn(): object|array|string|null => $this->resolveMountedActionSchemaRecord($mountedAction))
                 ->key($schemaName)
                 ->statePath("mountedActionsData.{$actionNestingIndex}")
@@ -604,12 +613,14 @@ trait HasActions
      */
     protected function forgetMountedActionSchema(int $actionNestingIndex): void
     {
-        if (! $this instanceof InteractsWithSchemas) {
+        $host = $this->getActionsSchemaHostOrNull();
+
+        if ($host === null) {
             return;
         }
 
-        $this->cacheSchema("mountedActionSchema{$actionNestingIndex}", null);
-        $this->clearSchemaValidation("mountedActionSchema{$actionNestingIndex}");
+        $host->cacheSchema("mountedActionSchema{$actionNestingIndex}", null);
+        $host->clearSchemaValidation("mountedActionSchema{$actionNestingIndex}");
     }
 
     /**
@@ -666,12 +677,10 @@ trait HasActions
 
             $resolvedActions[] = $resolvedAction;
 
-            if ($this instanceof InteractsWithSchemas) {
-                $this->cacheSchema(
-                    "mountedActionSchema{$actionNestingIndex}",
-                    $this->getMountedActionSchema($actionNestingIndex, $resolvedAction),
-                );
-            }
+            $this->getActionsSchemaHostOrNull()?->cacheSchema(
+                "mountedActionSchema{$actionNestingIndex}",
+                $this->getMountedActionSchema($actionNestingIndex, $resolvedAction),
+            );
         }
 
         return $resolvedActions;
@@ -698,7 +707,14 @@ trait HasActions
             return null;
         }
 
-        $returnTypeReflection = new ReflectionMethod($this, $methodName)->getReturnType();
+        $methodReflection = new ReflectionMethod($this, $methodName);
+
+        // Security: a client names the method through mountAction()'s $name, so refuse before invoking any method that needs an argument or does not declare an action.
+        if ($methodReflection->getNumberOfRequiredParameters() > 0) {
+            return null;
+        }
+
+        $returnTypeReflection = $methodReflection->getReturnType();
 
         if (!$returnTypeReflection instanceof ReflectionType) {
             return null;
@@ -722,6 +738,12 @@ trait HasActions
 
         if (! $action instanceof Action) {
             throw new ActionNotResolvableException('Actions must be an instance of ' . Action::class . ". The [{$methodName}] method on the live component returned an instance of [" . get_debug_type($action) . '].');
+        }
+
+        if ($action->getName() !== $name) {
+            $action->liveComponent($this);
+
+            return $action;
         }
 
         return $this->cacheAction($action);
@@ -797,6 +819,22 @@ trait HasActions
         return $this->cachedActions[$action->getName()] = $action;
     }
 
+    /**
+     * @internal
+     */
+    public function markActionModalsRendered(): void
+    {
+        $this->hasRenderedActionModals = true;
+    }
+
+    /**
+     * @internal
+     */
+    public function hasRenderedActionModals(): bool
+    {
+        return $this->hasRenderedActionModals;
+    }
+
     public function getActionsHostId(): string
     {
         return $this->actionsHostId ??= bin2hex(random_bytes(4));
@@ -851,7 +889,12 @@ trait HasActions
 
         $resolvedAction = $this->getAction($descriptor['name']);
 
-        if ($resolvedAction !== null && (is_object($record = $this->resolveMountedActionRecord($descriptor)) || filled($record))) {
+        // Security: an action is mounted only under its own name, so a method that answers an action named otherwise cannot be mounted by the name of the method.
+        if ($resolvedAction === null || $resolvedAction->getName() !== $descriptor['name']) {
+            return null;
+        }
+
+        if (is_object($record = $this->resolveMountedActionRecord($descriptor)) || filled($record)) {
             $resolvedAction->record($record);
         }
 
@@ -887,8 +930,8 @@ trait HasActions
         $recordKey = $descriptor['context']['recordKey'] ?? null;
 
         if (filled($recordKey)) {
-            if (! is_scalar($recordKey)) {
-                throw new ActionNotResolvableException(sprintf('Record key of type [%s] is not a valid identifier.', get_debug_type($recordKey)));
+            if (! is_string($recordKey) && ! is_int($recordKey)) {
+                throw new ActionNotResolvableException('The record key must be a string or an integer.');
             }
 
             $record = $this->getTableRecord((string) $recordKey);
@@ -900,6 +943,10 @@ trait HasActions
             $resolvedAction->getRootGroup()?->record($record) ?? $resolvedAction->record($record);
         }
 
+        if (! filled($recordKey) && in_array($resolvedAction, $this->getTable()->getFlatRecordActions(), true)) {
+            throw new ActionNotResolvableException(sprintf('Action [%s] is a record action of the table; name its record.', $descriptor['name']));
+        }
+
         return $resolvedAction;
     }
 
@@ -909,9 +956,7 @@ trait HasActions
      */
     protected function resolveSchemaComponentAction(array $descriptor, array $parentActions): ?Action
     {
-        if (! $this instanceof InteractsWithSchemas) {
-            throw new LogicException('An action context supplied a schemaComponent key but ' . static::class . ' is not a schema host — implement ' . InteractsWithSchemas::class . ' and use the ' . HasSchemas::class . ' trait.');
-        }
+        $host = $this->getActionsSchemaHostOrNull() ?? throw new LogicException('An action context supplied a schemaComponent key but ' . static::class . ' is not a schema host — implement ' . InteractsWithSchemas::class . ' and use the ' . HasSchemas::class . ' trait.');
 
         $key = $descriptor['context']['schemaComponent'] ?? null;
 
@@ -923,11 +968,11 @@ trait HasActions
         $schemaName = ($dotPosition === false) ? $key : mb_substr($key, 0, $dotPosition);
         $nestedContainerKey = ($dotPosition === false) ? null : mb_substr($key, $dotPosition + 1);
 
-        if (($parentActions !== []) && (! $this->hasCachedSchema($schemaName))) {
+        if (($parentActions !== []) && (! $host->hasCachedSchema($schemaName))) {
             return null;
         }
 
-        $schema = $this->resolveSchemaByName($schemaName);
+        $schema = $host->resolveSchemaByName($schemaName);
 
         if (!$schema instanceof Schema) {
             return null;
@@ -936,5 +981,10 @@ trait HasActions
         $action = $schema->getAction($descriptor['name'], $nestedContainerKey);
 
         return $action?->liveComponent($this);
+    }
+
+    private function getActionsSchemaHostOrNull(): ?InteractsWithSchemas
+    {
+        return $this instanceof InteractsWithSchemas ? $this : null;
     }
 }

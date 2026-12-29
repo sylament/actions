@@ -26,9 +26,9 @@ trait CanOpenModal
     protected bool|Closure|null $isModalHidden = null;
 
     /**
-     * @var array<Action|ActionGroup>
+     * @var array<Action|ActionGroup>|null
      */
-    protected array $cachedExtraModalFooterActions;
+    protected ?array $cachedExtraModalFooterActions = null;
 
     /**
      * @var array<Action|ActionGroup>|Closure
@@ -36,9 +36,9 @@ trait CanOpenModal
     protected array|Closure $extraModalFooterActions = [];
 
     /**
-     * @var array<string, Action>
+     * @var array<string, Action>|null
      */
-    protected array $cachedModalActions;
+    protected ?array $cachedModalActions = null;
 
     /**
      * @var array<Action|Closure>
@@ -46,9 +46,9 @@ trait CanOpenModal
     protected array $modalActions = [];
 
     /**
-     * @var array<Action|ActionGroup>
+     * @var array<Action|ActionGroup>|null
      */
-    protected array $cachedModalFooterActions;
+    protected ?array $cachedModalFooterActions = null;
 
     /**
      * @var array<Action>|Closure|null
@@ -420,7 +420,7 @@ trait CanOpenModal
             $actions = [];
 
             foreach ($this->evaluate($this->modalFooterActions) as $modalAction) {
-                $actions[$modalAction->getName()] = $this->prepareModalAction($modalAction);
+                $actions[$modalAction->getName()] = $this->prepareModalAction($modalAction->getClone());
             }
 
             return $this->cachedModalFooterActions = $actions;
@@ -503,6 +503,8 @@ trait CanOpenModal
         $actions = [];
 
         foreach ($this->evaluate($this->extraModalFooterActions) as $action) {
+            $action = $action->getClone();
+
             if ($action instanceof ActionGroup) {
                 $actions[] = $this->prepareModalActionGroup($action);
             } else {
@@ -536,7 +538,7 @@ trait CanOpenModal
 
         foreach ($this->modalActions as $action) {
             foreach (wrap($this->evaluate($action)) as $modalAction) {
-                $actions[$modalAction->getName()] = $this->prepareModalAction($modalAction);
+                $actions[$modalAction->getName()] = $this->prepareModalAction($modalAction->getClone());
             }
         }
 

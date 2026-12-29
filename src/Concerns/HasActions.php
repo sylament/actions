@@ -77,6 +77,16 @@ trait HasActions
     protected ?array $cachedMountedActions = null;
 
     /**
+     * The frames resolved so far while a stack resolves, which the getters answer meanwhile, so a closure reading
+     * the stack does not start resolving it again.
+     *
+     * @internal
+     *
+     * @var array<Action>|null
+     */
+    protected ?array $resolvingMountedActions = null;
+
+    /**
      * @internal
      *
      * @var array<int, bool>
@@ -220,8 +230,8 @@ trait HasActions
         $action->mergeArguments($arguments);
 
         try {
-            if ($action->getNestingIndex() === 0) {
-                $this->refuseForeignRecordKey($this->mountedActions[0], $action);
+            foreach (array_values($mountedActions) as $actionNestingIndex => $mountedAction) {
+                $this->refuseForeignRecordKey($actionNestingIndex, $this->mountedActions[$actionNestingIndex], $mountedAction);
             }
         } catch (ActionNotResolvableException) {
             $action->arguments($originalArguments);
@@ -508,6 +518,10 @@ trait HasActions
 
         $actionNestingIndex ??= array_key_last($this->mountedActions);
 
+        if ($this->resolvingMountedActions !== null) {
+            return $this->resolvingMountedActions[$actionNestingIndex] ?? null;
+        }
+
         if (array_key_exists((string) $actionNestingIndex, $this->cachedMountedActions ?? [])) {
             return $this->cachedMountedActions[$actionNestingIndex];
         }
@@ -524,6 +538,10 @@ trait HasActions
     {
         if ($this->mountedActions === []) {
             return [];
+        }
+
+        if ($this->resolvingMountedActions !== null) {
+            return $this->resolvingMountedActions;
         }
 
         $cachedMountedActions = $this->cachedMountedActions ?? [];
@@ -641,9 +659,18 @@ trait HasActions
 
         $actionNestingIndex = $mountedAction?->getNestingIndex() ?? array_key_last($this->mountedActions);
 
-        return $this->cachedMountedActionHasSchema[$actionNestingIndex] ??= count(
-            $this->getMountedActionSchema($actionNestingIndex, $mountedAction)?->getComponents() ?? [],
-        ) > 0;
+        if (isset($this->cachedMountedActionHasSchema[$actionNestingIndex])) {
+            return $this->cachedMountedActionHasSchema[$actionNestingIndex];
+        }
+
+        $hasSchema = count($this->getMountedActionSchema($actionNestingIndex, $mountedAction)?->getComponents() ?? []) > 0;
+
+        // A stack still resolving answers no schema for a frame it has not reached.
+        if ($this->resolvingMountedActions === null) {
+            $this->cachedMountedActionHasSchema[$actionNestingIndex] = $hasSchema;
+        }
+
+        return $hasSchema;
     }
 
     /**
@@ -697,12 +724,16 @@ trait HasActions
      */
     protected function cacheMountedActions(array $mountedActions): array
     {
+        $this->resolvingMountedActions = [];
+
         try {
             return $this->cachedMountedActions = $this->resolveActions($mountedActions);
         } catch (ActionNotResolvableException) {
             $this->forgetCachedMountedActionSchemas();
 
             return $this->cachedMountedActions = [];
+        } finally {
+            $this->resolvingMountedActions = null;
         }
     }
 
@@ -764,13 +795,15 @@ trait HasActions
                 $resolvedAction->mergeArguments($descriptor['arguments']);
             }
 
-            if ($actionNestingIndex === 0) {
-                $this->refuseForeignRecordKey($descriptor, $resolvedAction);
-            }
+            $this->refuseForeignRecordKey($actionNestingIndex, $descriptor, $resolvedAction);
 
             $resolvedAction->nestingIndex($actionNestingIndex);
 
             $resolvedActions[] = $resolvedAction;
+
+            if ($this->resolvingMountedActions !== null) {
+                $this->resolvingMountedActions = $resolvedActions;
+            }
 
             $this->getActionsSchemaHostOrNull()?->cacheSchema(
                 "mountedActionSchema{$actionNestingIndex}",
@@ -802,7 +835,7 @@ trait HasActions
             return null;
         }
 
-        // Security: a client names the method through mountAction()'s $name, so refuse before invoking any method of the host's contract (getMountedAction() resolves the stack that names it, and so recurses), any that needs an argument or any that does not declare an action.
+        // Security: a client names the method through mountAction()'s $name, so refuse before invoking any method of the host's contract (the host's own machinery, whose getMountedAction() answers a mounted action under a name that is not its own), any that needs an argument or any that does not declare an action.
         if (method_exists(InteractsWithActions::class, $methodName)) {
             return null;
         }
@@ -1007,23 +1040,31 @@ trait HasActions
     }
 
     /**
-     * Refuses the record key a client sent for the stack's root frame when `resolveAction()` resolves it: a key that is
-     * no string or int, or that differs from the key the action mints, a key sent where it mints none included. A frame
-     * that sends no key passes, and a table's or a schema component's frame is its own resolver's.
+     * Refuses the record key a client sent for a schema component's frame, at any depth, or for the stack's root frame
+     * when `resolveAction()` resolves it: a key that is no string or int, or that differs from the key the action mints,
+     * a key sent where it mints none included. A frame that sends no key passes, a table's frame is its own resolver's,
+     * a parent's modal action above the root is not compared, and neither is a schema component's action whose own
+     * `record()` names another record than its schema's.
      *
      * @param array{name: string, arguments: array<string, mixed>, context: array<string, mixed>} $descriptor
      *
      * @throws ActionNotResolvableException
      */
-    private function refuseForeignRecordKey(array $descriptor, Action $action): void
+    private function refuseForeignRecordKey(int $actionNestingIndex, array $descriptor, Action $action): void
     {
         $recordKey = $descriptor['context']['recordKey'] ?? null;
+        // The order resolveActions() asks in: a frame naming a schema component is resolved as one, whatever else it carries.
+        $isSchemaComponentFrame = filled($descriptor['context']['schemaComponent'] ?? null);
 
-        if ($recordKey === null || filled($descriptor['context']['schemaComponent'] ?? null) || $this->isTableActionDescriptor($descriptor)) {
+        if ($recordKey === null || (! $isSchemaComponentFrame && ($actionNestingIndex > 0 || $this->isTableActionDescriptor($descriptor)))) {
             return;
         }
 
-        // Security: an action outside a table or a schema takes no record from the client, whose key carries no checksum, so the key is only compared with the one the action mints from the record its host or its arguments gave it.
+        if ($isSchemaComponentFrame && $this->namesAnotherRecordThanItsSchema($action)) {
+            return;
+        }
+
+        // Security: the key carries no checksum, so it binds no record and is only compared with the one the action mints from the record its component, its host or its arguments gave it, which refuses a frame whose component now holds another record.
         if (! is_string($recordKey) && ! is_int($recordKey)) {
             throw new ActionNotResolvableException('The record key must be a string or an integer.');
         }
@@ -1033,6 +1074,35 @@ trait HasActions
         if (! is_string($mintedRecordKey) || ((string) $recordKey !== $mintedRecordKey)) {
             throw new ActionNotResolvableException(sprintf('Action [%s] does not belong to the record its key names.', $descriptor['name']));
         }
+    }
+
+    /**
+     * Whether a `record()` of the action's own, or of a group holding it, names another record than its schema's, so
+     * the action is not tied to what its component holds.
+     */
+    private function namesAnotherRecordThanItsSchema(Action $action): bool
+    {
+        $owner = $action;
+
+        while ($owner !== null && ! $owner->hasRecord()) {
+            $owner = $owner->getGroup();
+        }
+
+        if ($owner === null) {
+            return false;
+        }
+
+        $record = $action->getRecord(withDefault: false);
+        $schemaRecord = $action->getSchemaContainer()?->getRecord() ?? $action->getSchemaComponent()?->getRecord();
+
+        if (! $record || $record === $schemaRecord) {
+            return false;
+        }
+
+        // Security: a component's record() closure is read again on every call and may answer a new object each time, which a `record()` answering null falls back to, so objects are told apart by class and key, never by identity alone.
+        return ! is_object($record) || ! is_object($schemaRecord)
+            || $record::class !== $schemaRecord::class
+            || $action->resolveRecordKey($record) !== $action->resolveRecordKey($schemaRecord);
     }
 
     /**

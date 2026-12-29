@@ -18,10 +18,11 @@ trait RefusesUnmappedData
      * would drop.
      *
      * @param array<string, mixed> $data the hook's answer
+     * @param string $wayOut where the action sets a value the user must not choose
      *
      * @throws LogicException when the hook added a path no component of the schema maps
      */
-    protected function refuseUnmappedData(Schema $schema, array $data): void
+    protected function refuseUnmappedData(Schema $schema, array $data, string $wayOut = 'take the write over with using()'): void
     {
         $paths = $schema->findUnmappedAdditions($this->getUnmutatedData(), $data);
 
@@ -30,12 +31,12 @@ trait RefusesUnmappedData
         }
 
         throw new LogicException(sprintf(
-            'The %s added [%s] in %s, but no component of its %s maps those paths, so the default write would drop them. Map each with a component — a Hidden one for a value the user should not type, with required(false) where the record would otherwise require it — or %s.',
+            'The %s added [%s] in %s, but no component of its %s maps those paths, so the default write would drop them. Map each with a component for a value the user may choose, with required(false) where the record would otherwise require it, or %s: a user can write every field, a Hidden one included.',
             sprintf('[%s] action', $this->getName()),
             implode(', ', $paths),
             'mutateDataUsing()',
             'schema',
-            'take the write over with using()',
+            $wayOut,
         ));
     }
 }

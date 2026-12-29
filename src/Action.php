@@ -14,11 +14,14 @@ use Sylament\Actions\Concerns\BelongsToGroup;
 use Sylament\Actions\Concerns\BelongsToLiveComponent;
 use Sylament\Actions\Concerns\BelongsToSchemaComponent;
 use Sylament\Actions\Concerns\BelongsToTable;
+use Sylament\Actions\Concerns\CanBeAuthorized;
 use Sylament\Actions\Concerns\CanBeDisabled;
 use Sylament\Actions\Concerns\CanBeHidden;
 use Sylament\Actions\Concerns\CanBeMarkedAsRead;
 use Sylament\Actions\Concerns\CanBeMounted;
 use Sylament\Actions\Concerns\CanBeOutlined;
+use Sylament\Actions\Concerns\CanBeRateLimited;
+use Sylament\Actions\Concerns\CanBeSorted;
 use Sylament\Actions\Concerns\CanCallParentAction;
 use Sylament\Actions\Concerns\CanClose;
 use Sylament\Actions\Concerns\CanDeselectRecordsAfterCompletion;
@@ -45,6 +48,7 @@ use Sylament\Actions\Concerns\HasParentActions;
 use Sylament\Actions\Concerns\HasSchema;
 use Sylament\Actions\Concerns\HasSize;
 use Sylament\Actions\Concerns\HasTableIcon;
+use Sylament\Actions\Concerns\HasTooltip;
 use Sylament\Actions\Concerns\HasWizard;
 use Sylament\Actions\Concerns\InteractsWithRecord;
 use Sylament\Actions\Concerns\InteractsWithSelectedRecords;
@@ -62,7 +66,6 @@ use Sylament\Support\Components\Concerns\HasIcon;
 use Sylament\Support\Components\Concerns\HasIconManager;
 use Sylament\Support\Components\Concerns\HasIconPosition;
 use Sylament\Support\Components\Concerns\HasIconSize;
-use Sylament\Support\Components\Concerns\HasTooltip;
 use Sylament\Support\Components\ViewComponent;
 use Sylament\Support\Contracts\ScalableIcon;
 use Sylament\Support\Enums\IconPosition;
@@ -71,6 +74,7 @@ use Sylament\Support\Enums\Size;
 use Sylament\Support\Evaluation\ClosureParameter;
 use Sylament\Support\Exceptions\Cancel;
 use Sylament\Support\Exceptions\Halt;
+use Sylament\Tables\Columns\Column;
 use Sylament\Tables\Contracts\InteractsWithTable;
 use Sylament\Tables\Table;
 use Twig\Environment;
@@ -88,11 +92,14 @@ class Action extends ViewComponent
     use BelongsToTable;
     use CanAccessAssociations;
     use CanAccessProperties;
+    use CanBeAuthorized;
     use CanBeDisabled;
     use CanBeHidden;
     use CanBeMarkedAsRead;
     use CanBeMounted;
     use CanBeOutlined;
+    use CanBeRateLimited;
+    use CanBeSorted;
     use CanCallParentAction;
     use CanClose;
     use CanDeselectRecordsAfterCompletion;
@@ -150,7 +157,7 @@ class Action extends ViewComponent
 
     protected ?int $nestingIndex = null;
 
-    protected ?Action $parentAction = null;
+    protected ?self $parentAction = null;
 
     /**
      * @internal memo: configure() has returned, so a call on the action is the developer's own
@@ -631,20 +638,27 @@ class Action extends ViewComponent
     }
 
     /**
-     * A table-bound action carries the key the table itself minted for the
-     * record — a composite identifier included — so the mount resolves through
-     * `getTableRecord()` against the same string the row rendered. Every other
-     * action keeps the literal `id` reading, and only where one scalar field is
-     * the record's whole identity: a host resolves the key by the record's own
-     * identity, which one field out of several never spells.
+     * The key a frame carries for the action's record. A table action with no
+     * parent action carries one only as a record action of its table, not a
+     * bulk one, or as a column's action, and then, for a record of the table's
+     * class, the key the table mints, a composite identifier included. Such an
+     * action holding a record of another class, and every other action, one in
+     * another's modal included, carries the record's literal `id`, and only
+     * where one scalar field is the record's whole identity, else none.
      */
     private function resolveContextRecordKey(): ?string
     {
-        $record = $this->getRecord(withDefault: false);
         $table = $this->getTable();
+        $isRootTableAction = $table instanceof Table && ! $this->getParentAction() instanceof self;
+
+        if ($isRootTableAction && ! $this->isRecordOrColumnActionOf($table)) {
+            return null;
+        }
+
+        $record = $this->getRecord(withDefault: false);
         $recordClass = $table?->getRecordClass();
 
-        if ($table instanceof Table && $recordClass !== null && $record instanceof $recordClass) {
+        if ($isRootTableAction && $recordClass !== null && $record instanceof $recordClass) {
             return $table->getRecordKey($record);
         }
 
@@ -653,6 +667,20 @@ class Action extends ViewComponent
         }
 
         return $this->resolveRecordKey($record);
+    }
+
+    /**
+     * A record action is found by its name, as Filament's `getContext()` asks,
+     * because each row draws a clone of it; a column's action by identity, as
+     * `resolveTableAction()` binds it.
+     */
+    private function isRecordOrColumnActionOf(Table $table): bool
+    {
+        if (! $this->isBulk() && array_key_exists($this->getName(), $table->getFlatRecordActions())) {
+            return true;
+        }
+
+        return array_any($table->getColumns(), fn(Column $column): bool => $column->getAction() === $this);
     }
 
     /**
@@ -698,7 +726,7 @@ class Action extends ViewComponent
             'mountedActions' => ClosureParameter::make($this->getLiveComponent()->getMountedActions()),
             'schemaOperation', 'context', 'operation' => ClosureParameter::make($this->getSchemaContainer()?->getOperation() ?? $this->getSchemaComponent()?->getContainer()->getOperation()),
             'records', 'selectedRecords' => $this->hasCanAccessSelectedRecords()
-                ? ClosureParameter::make($this->getSelectedRecords())
+                ? ClosureParameter::make($this->getIndividuallyAuthorizedSelectedRecords())
                 : parent::resolveDefaultClosureDependencyForEvaluationByName($parameterName),
             'recordsQuery', 'selectedRecordsQuery' => $this->hasCanAccessSelectedRecords()
                 ? ClosureParameter::make($this->getSelectedRecordsQuery())

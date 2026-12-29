@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Sylament\Actions;
 
+use Sylament\Actions\RateLimiting\ActionRateLimiter;
 use Sylament\Actions\Testing\ExceptionRecorder;
+use Sylament\Actions\Testing\LiveComponentMountPreparers;
 use Sylament\Actions\Twig\Extension\ActionExtension;
 use Sylament\Actions\Twig\ModalsRequirementListener;
 use Sylament\Support\DependencyInjection\Compiler\RemoveTestOnlyServicesPass;
@@ -13,8 +15,16 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\HttpKernel\KernelEvents;
 
+use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
+use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_iterator;
+
 class SylamentActionsBundle extends SylamentBundle
 {
+    /**
+     * Tags a test-only `PreparesLiveComponentMount`, which `createLiveComponent()` runs before UX's tester mounts.
+     */
+    public const string LIVE_COMPONENT_MOUNT_PREPARER_TAG = 'sylament.live_component_mount_preparer';
+
     /**
      * @param array<string, mixed> $config
      */
@@ -24,6 +34,7 @@ class SylamentActionsBundle extends SylamentBundle
         $this->configureTwigComponents($configurator);
         $this->configureTwigExtensions($configurator);
         $this->configureModalsRequirement($configurator);
+        $this->configureRateLimiter($configurator);
         $this->configureTesting($configurator);
     }
 
@@ -82,6 +93,17 @@ class SylamentActionsBundle extends SylamentBundle
             ]);
     }
 
+    private function configureRateLimiter(ContainerConfigurator $configurator): void
+    {
+        $configurator->services()
+            ->set(ActionRateLimiter::class)
+            ->args([
+                service('limiter_builder')->nullOnInvalid(),
+                service('request_stack'),
+                service('security.token_storage')->nullOnInvalid(),
+            ]);
+    }
+
     private function configureTesting(ContainerConfigurator $configurator): void
     {
         $configurator->services()
@@ -93,6 +115,10 @@ class SylamentActionsBundle extends SylamentBundle
                 'priority' => 128,
             ])
             ->tag('kernel.reset', ['method' => 'reset'])
+            ->tag(RemoveTestOnlyServicesPass::TAG)
+            ->set(LiveComponentMountPreparers::class)
+            ->public()
+            ->args([tagged_iterator(self::LIVE_COMPONENT_MOUNT_PREPARER_TAG)])
             ->tag(RemoveTestOnlyServicesPass::TAG);
     }
 }

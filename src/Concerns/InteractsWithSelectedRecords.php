@@ -7,7 +7,13 @@ namespace Sylament\Actions\Concerns;
 use Closure;
 use Doctrine\ORM\QueryBuilder;
 use LogicException;
+use Sylament\Support\Authorization\DenyResponse;
 use Sylament\Tables\Contracts\InteractsWithTable;
+use Symfony\Contracts\Translation\TranslatableInterface;
+use Twig\Markup;
+
+use function Sylament\Support\blank;
+use function Sylament\Support\filled;
 
 trait InteractsWithSelectedRecords
 {
@@ -16,6 +22,23 @@ trait InteractsWithSelectedRecords
     protected int $totalSelectedRecordsCount = 0;
 
     protected int $successfulSelectedRecordsCount = 0;
+
+    /**
+     * Filled by per-record authorization: the message of each `DenyResponse` key's denials,
+     * already rendered and translated.
+     *
+     * @var list<string|Markup>
+     */
+    protected array $bulkAuthorizationFailureMessages = [];
+
+    protected int $bulkAuthorizationFailureWithoutMessageCount = 0;
+
+    /**
+     * @var array<string, array{message: string|TranslatableInterface|Closure|null, count: int}>
+     */
+    protected array $bulkProcessingFailureMessages = [];
+
+    protected int $bulkProcessingFailureWithoutMessageCount = 0;
 
     /**
      * @internal
@@ -78,6 +101,78 @@ trait InteractsWithSelectedRecords
     }
 
     /**
+     * The selected records the action may act on: under `authorizeIndividualRecords()`, each record
+     * asked `getIndividualRecordAuthorizationResponse()`, a denied one left out and counted as a
+     * failure, the denials of one `DenyResponse` key grouped under its message and every other denial
+     * counted without one; else the selection as `getSelectedRecords()` reads it.
+     *
+     * @return list<object|array<string, mixed>>|list<string>
+     *
+     * @throws LogicException when the action authorizes its records one by one but reads their keys alone, or a row that is no record
+     */
+    public function getIndividuallyAuthorizedSelectedRecords(): array
+    {
+        if (! $this->shouldAuthorizeIndividualRecords()) {
+            return $this->getSelectedRecords();
+        }
+
+        if (! $this->shouldFetchSelectedRecords()) {
+            throw new LogicException("The action [{$this->getName()}] authorizes its selected records one by one, which needs the records: drop fetchSelectedRecords(false) or authorizeIndividualRecords().");
+        }
+
+        $authorizedRecords = [];
+        $deniedResponses = [];
+        $failureCounts = [];
+        $failureCountWithoutMessage = 0;
+
+        try {
+            foreach ($this->getSelectedRecords() as $record) {
+                if (! is_object($record)) {
+                    throw new LogicException(sprintf('The action [%s] authorizes its selected records one by one, which needs records, not [%s] rows.', $this->getName(), get_debug_type($record)));
+                }
+
+                $response = $this->getIndividualRecordAuthorizationResponse($record);
+
+                if ($response->isGranted) {
+                    $authorizedRecords[] = $record;
+
+                    continue;
+                }
+
+                if ($response instanceof DenyResponse) {
+                    $key = $response->getKey() ?? '';
+
+                    $deniedResponses[$key] ??= $response;
+                    $failureCounts[$key] = ($failureCounts[$key] ?? 0) + 1;
+                } else {
+                    $failureCountWithoutMessage++;
+                }
+
+                $this->successfulSelectedRecordsCount--;
+            }
+        } finally {
+            $messages = [];
+
+            foreach ($deniedResponses as $key => $response) {
+                $message = $this->getDenialMessage($response, count: $failureCounts[$key], total: $this->totalSelectedRecordsCount);
+
+                if (blank($message)) {
+                    $failureCountWithoutMessage += $failureCounts[$key];
+
+                    continue;
+                }
+
+                $messages[] = $message;
+            }
+
+            $this->bulkAuthorizationFailureMessages = $messages;
+            $this->bulkAuthorizationFailureWithoutMessageCount = $failureCountWithoutMessage;
+        }
+
+        return $authorizedRecords;
+    }
+
+    /**
      * The table host both readers go through: the access flag first, then the
      * host's shape, so an action reaching for a selection it never asked for
      * and one mounted on a host that has no table fail differently.
@@ -116,9 +211,18 @@ trait InteractsWithSelectedRecords
         $this->hasCountedSelectedRecords = true;
     }
 
-    public function reportBulkProcessingFailure(): void
+    public function reportBulkProcessingFailure(?string $key = null, string|TranslatableInterface|Closure|null $message = null): void
     {
         $this->countSelectedRecordsOnce();
+
+        if (filled($key)) {
+            $this->bulkProcessingFailureMessages[$key] = [
+                'message' => $message,
+                'count' => ($this->bulkProcessingFailureMessages[$key]['count'] ?? 0) + 1,
+            ];
+        } else {
+            $this->bulkProcessingFailureWithoutMessageCount++;
+        }
 
         $this->successfulSelectedRecordsCount--;
     }
@@ -127,14 +231,53 @@ trait InteractsWithSelectedRecords
     {
         $this->countSelectedRecordsOnce();
 
+        $this->bulkProcessingFailureWithoutMessageCount = $this->successfulSelectedRecordsCount - $count;
         $this->successfulSelectedRecordsCount = $count;
     }
 
-    public function reportCompleteBulkProcessingFailure(): void
+    public function reportCompleteBulkProcessingFailure(?string $key = null, string|TranslatableInterface|Closure|null $message = null): void
     {
         $this->countSelectedRecordsOnce();
 
+        if (filled($key)) {
+            $this->bulkProcessingFailureMessages[$key] = [
+                'message' => $message,
+                'count' => $this->totalSelectedRecordsCount,
+            ];
+        } else {
+            $this->bulkProcessingFailureWithoutMessageCount += $this->totalSelectedRecordsCount;
+        }
+
         $this->successfulSelectedRecordsCount = 0;
+    }
+
+    /**
+     * The message of each keyed failure that has one, evaluated with its own count, rendered and
+     * translated: a string stays text and a `Markup` stays markup, for the failure body to escape.
+     *
+     * @return list<string|Markup>
+     */
+    public function getBulkProcessingFailureMessages(): array
+    {
+        $messages = [];
+
+        foreach ($this->bulkProcessingFailureMessages as $failure) {
+            if (blank($failure['message'])) {
+                continue;
+            }
+
+            $message = $this->translateText($this->renderTemplate($this->evaluate($failure['message'], [
+                'count' => $failure['count'],
+                'failureCount' => $failure['count'],
+                'isAll' => $failure['count'] === $this->totalSelectedRecordsCount,
+                'total' => $this->totalSelectedRecordsCount,
+                'totalCount' => $this->totalSelectedRecordsCount,
+            ])));
+
+            $messages[] = $message;
+        }
+
+        return $messages;
     }
 
     public function getTotalSelectedRecordsCount(): int

@@ -11,8 +11,10 @@ use ReflectionNamedType;
 use ReflectionType;
 use ReflectionUnionType;
 use Sylament\Actions\Action;
+use Sylament\Actions\Contracts\InteractsWithActions;
 use Sylament\Actions\Enums\ActionStatus;
 use Sylament\Actions\Exceptions\ActionNotResolvableException;
+use Sylament\Actions\RateLimiting\ActionRateLimiter;
 use Sylament\Schemas\Components\Component;
 use Sylament\Schemas\Concerns\HasSchemas;
 use Sylament\Schemas\Contracts\InteractsWithSchemas;
@@ -21,8 +23,12 @@ use Sylament\Schemas\Schema;
 use Sylament\Schemas\State\Relationship;
 use Sylament\Support\Exceptions\Cancel;
 use Sylament\Support\Exceptions\Halt;
+use Sylament\Tables\Columns\Column;
 use Sylament\Tables\Contracts\InteractsWithTable;
 use Symfony\Component\HttpFoundation\RedirectResponse;
+use Symfony\Component\RateLimiter\Exception\RateLimitExceededException;
+use Symfony\Component\Security\Core\Authorization\AccessDecision;
+use Symfony\Contracts\Service\Attribute\Required;
 use Symfony\Contracts\Translation\TranslatableInterface;
 use Symfony\UX\LiveComponent\Attribute\LiveAction;
 use Symfony\UX\LiveComponent\Attribute\LiveArg;
@@ -77,58 +83,22 @@ trait HasActions
      */
     protected array $cachedMountedActionHasSchema = [];
 
-    protected ?Closure $resolveRecordUsing = null;
+    /**
+     * @internal the service `setActionRateLimiter()` injects
+     */
+    protected ?ActionRateLimiter $actionRateLimiter = null;
 
-    public function resolveRecordUsing(?Closure $callback): static
-    {
-        $this->resolveRecordUsing = $callback;
+    private ?Action $tableRowBoundAction = null;
 
-        return $this;
-    }
+    private ?string $tableRowBoundRecordKey = null;
 
     /**
-     * The last frame's record, resolved from its key — only for a stack of one:
-     * a nested frame inherits its parent's record through prepareModalAction().
-     *
      * @internal
      */
-    protected function getMountedActionRecord(): mixed
+    #[Required]
+    public function setActionRateLimiter(ActionRateLimiter $actionRateLimiter): void
     {
-        if (count($this->mountedActions) !== 1) {
-            return null;
-        }
-
-        return $this->resolveMountedActionRecord(array_last($this->mountedActions));
-    }
-
-    /**
-     * A frame's record from its context key. A component-owned frame answers
-     * null — its record comes off the component chain — and so does a row frame
-     * on a table host, whose binding happened in resolveTableAction().
-     *
-     * @param array{name: string, arguments: array<string, mixed>, context: array<string, mixed>} $descriptor
-     */
-    protected function resolveMountedActionRecord(array $descriptor): mixed
-    {
-        $recordKey = $descriptor['context']['recordKey'] ?? null;
-
-        if ($recordKey === null || filled($descriptor['context']['schemaComponent'] ?? null)) {
-            return null;
-        }
-
-        if ($this->getActionsTableHostOrNull() !== null && filled($descriptor['context']['table'] ?? null)) {
-            return null;
-        }
-
-        if ($this->resolveRecordUsing === null) {
-            return null;
-        }
-
-        if (! is_string($recordKey) && ! is_int($recordKey)) {
-            throw new ActionNotResolvableException('The record key must be a string or an integer.');
-        }
-
-        return ($this->resolveRecordUsing)((string) $recordKey);
+        $this->actionRateLimiter = $actionRateLimiter;
     }
 
     /**
@@ -161,6 +131,12 @@ trait HasActions
             }
 
             try {
+                if ($action->hasAuthorizationNotification() && ! ($response = $action->getAuthorizationResponseWithMessage())->isGranted) {
+                    $action->sendUnauthorizedNotification($response);
+
+                    throw new Cancel();
+                }
+
                 $hasSchema = $this->mountedActionHasSchema($action);
 
                 if ($hasSchema) {
@@ -238,15 +214,49 @@ trait HasActions
             return null;
         }
 
+        $mountedActions = $this->getMountedActions();
+
         $originalArguments = $action->getArguments();
         $action->mergeArguments($arguments);
 
-        if (is_object($record = $this->getMountedActionRecord()) || filled($record)) {
-            $action->record($record);
+        try {
+            if ($action->getNestingIndex() === 0) {
+                $this->refuseForeignRecordKey($this->mountedActions[0], $action);
+            }
+        } catch (ActionNotResolvableException) {
+            $action->arguments($originalArguments);
+            $this->forgetMountedActions();
+
+            return null;
         }
 
-        if ($action->isDisabled()) {
-            return null;
+        // Security: availability is judged after the merge, on the arguments and the record the body would run on.
+        foreach ($mountedActions as $mountedAction) {
+            if (! $this->isMountedActionAvailable($mountedAction)) {
+                $action->arguments($originalArguments);
+
+                if ($mountedAction !== $action) {
+                    $this->unmountAction(cancelParentActions: true);
+                }
+
+                return null;
+            }
+        }
+
+        $rateLimit = $action->getRateLimit();
+
+        if ($rateLimit !== null && $rateLimit !== 0) {
+            $rateLimiter = $this->actionRateLimiter
+                ?? throw new LogicException(sprintf('The action [%s] has a rate limit, which needs the container-built [%s], whose setActionRateLimiter() injects the rate limiter.', $action->getName(), static::class));
+
+            try {
+                $rateLimiter->hit($this, $action, $rateLimit, $this->getTableRowBoundRecordKey($action));
+            } catch (RateLimitExceededException $exception) {
+                $action->arguments($originalArguments);
+                $action->sendRateLimitedNotification($exception);
+
+                return null;
+            }
         }
 
         $originallyMountedActions = $this->mountedActions;
@@ -348,6 +358,22 @@ trait HasActions
     protected function afterActionCalled(Action $action): void {}
 
     /**
+     * The key of the row `resolveTableAction()` bound to the stack's root, for that root and each action its modals
+     * nest under it, reached through the parents `prepareModalAction()` chained; `null` for any other action.
+     */
+    private function getTableRowBoundRecordKey(Action $action): ?string
+    {
+        $root = $action;
+
+        while (($parentAction = $root->getParentAction()) instanceof Action) {
+            $root = $parentAction;
+        }
+
+        // Security: only `resolveTableAction()` writes the pair, after it binds a row its table lists, and it writes it again whenever it resolves a record or column action as a stack's root, which must name its row, so the identity compare hands the limiter the table's key for the row the server last bound to this very root, never a key a frame wrote nor a row bound to another action.
+        return ($root === $this->tableRowBoundAction) ? $this->tableRowBoundRecordKey : null;
+    }
+
+    /**
      * The identity a mounted stack is compared by while an action runs: an
      * action that replaced itself changed a name or a context, where one that
      * merely re-read its arguments did not.
@@ -373,19 +399,11 @@ trait HasActions
      */
     public function replaceMountedAction(string $name, array $arguments = [], array $context = []): void
     {
-        $staleSchemaIndexes = array_unique([
-            ...array_keys($this->mountedActions),
-            ...array_keys($this->mountedActionsData),
-        ]);
+        $this->forgetCachedMountedActionSchemas();
 
         $this->mountedActions = [];
         $this->cachedMountedActions = null;
         $this->mountedActionsData = [];
-        $this->cachedMountedActionHasSchema = [];
-
-        foreach ($staleSchemaIndexes as $actionNestingIndex) {
-            $this->forgetMountedActionSchema($actionNestingIndex);
-        }
 
         $this->mountAction($name, $arguments, $context);
     }
@@ -397,9 +415,25 @@ trait HasActions
             return;
         }
 
-        if ($this->cacheMountedActions($this->mountedActions) === []) {
-            $this->mountedActions = [];
+        $actions = $this->cacheMountedActions($this->mountedActions);
+
+        // Security: every mounted action, even one that would only send an authorization notification, is asked again on every live request, so a stack its user may no longer use leaves nothing of itself live.
+        if (($actions === []) || ! array_all($actions, $this->isMountedActionAvailable(...))) {
+            $this->forgetMountedActions();
         }
+    }
+
+    /**
+     * Drops the whole stack, its resolved cache, its data and every frame's schema, so a refused stack leaves nothing of
+     * itself live.
+     */
+    private function forgetMountedActions(): void
+    {
+        $this->forgetCachedMountedActionSchemas();
+
+        $this->mountedActions = [];
+        $this->cachedMountedActions = [];
+        $this->mountedActionsData = [];
     }
 
     #[LiveAction]
@@ -464,6 +498,11 @@ trait HasActions
     public function getMountedAction(?int $actionNestingIndex = null): ?Action
     {
         if ($this->mountedActions === []) {
+            return null;
+        }
+
+        // A stack over the limit never resolves, and resolving its top here would fail and forget the schemas, and their validation, of every frame beneath it.
+        if (count($this->mountedActions) > $this->getMaxMountedActions()) {
             return null;
         }
 
@@ -554,8 +593,9 @@ trait HasActions
      * Filament's model chain: the action's record, then its class — the host
      * default reached only when the action is not owned by a schema component —
      * then the owning component's record or class, then the host's own answer.
-     * A record that is neither an object nor an array record is the bare key a
-     * host resolver answered, and binds nothing — a string here means a class.
+     * A record that is neither an object nor an array record is a bare key the
+     * action holds, which nothing resolves, and binds nothing — a string here
+     * means a class.
      *
      * @internal
      *
@@ -622,6 +662,28 @@ trait HasActions
     }
 
     /**
+     * Forgets the schema of every mounted frame from the index on, so a field of a refused stack is reached by no
+     * state hook, exposed method or upload.
+     */
+    protected function forgetCachedMountedActionSchemas(int $fromNestingIndex = 0): void
+    {
+        $actionNestingIndexes = array_unique([
+            ...array_keys($this->mountedActions),
+            ...array_keys($this->cachedMountedActionHasSchema),
+        ]);
+
+        foreach ($actionNestingIndexes as $actionNestingIndex) {
+            if ($actionNestingIndex < $fromNestingIndex) {
+                continue;
+            }
+
+            $this->forgetMountedActionSchema($actionNestingIndex);
+
+            unset($this->cachedMountedActionHasSchema[$actionNestingIndex]);
+        }
+    }
+
+    /**
      * @return array<int, array{name: string, arguments: array<string, mixed>, context: array<string, mixed>}>
      */
     public function dehydrateMountedActions(): array
@@ -638,8 +700,25 @@ trait HasActions
         try {
             return $this->cachedMountedActions = $this->resolveActions($mountedActions);
         } catch (ActionNotResolvableException) {
+            $this->forgetCachedMountedActionSchemas();
+
             return $this->cachedMountedActions = [];
         }
+    }
+
+    /**
+     * Whether a mounted action may still be used: it is enabled, authorized and not only a link.
+     */
+    protected function isMountedActionAvailable(Action $action): bool
+    {
+        return ! $action->isDisabled()
+            && $action->isAuthorized()
+            && (!filled($action->getUrl()) || $action->isLiveComponentClickHandlerEnabled());
+    }
+
+    protected function getMaxMountedActions(): int
+    {
+        return 20;
     }
 
     /**
@@ -648,16 +727,30 @@ trait HasActions
      */
     protected function resolveActions(array $actions): array
     {
+        // Security: a client grows the stack by one frame per mountAction() call, and a schema component's action resolves under any parent, so a stack of any depth would otherwise be resolved on every later request, at a cost that grows with its depth.
+        if (count($actions) > $this->getMaxMountedActions()) {
+            throw new ActionNotResolvableException('Too many actions are mounted.');
+        }
+
         $resolvedActions = [];
 
+        $this->tableRowBoundAction = null;
+        $this->tableRowBoundRecordKey = null;
+
         foreach ($actions as $actionNestingIndex => $descriptor) {
+            $parentAction = array_last($resolvedActions);
+
+            if (($parentAction instanceof Action) && ($parentAction->isDisabled() || ! $parentAction->isAuthorized())) {
+                throw new ActionNotResolvableException('The parent action is not available.');
+            }
+
             if (mb_trim($descriptor['name']) === '') {
                 throw new ActionNotResolvableException('An action tried to resolve without a name.');
             }
 
             if (filled($descriptor['context']['schemaComponent'] ?? null)) {
                 $resolvedAction = $this->resolveSchemaComponentAction($descriptor, $resolvedActions);
-            } elseif ($this->getActionsTableHostOrNull() !== null && filled($descriptor['context']['table'] ?? null)) {
+            } elseif ($this->isTableActionDescriptor($descriptor)) {
                 $resolvedAction = $this->resolveTableAction($descriptor, $resolvedActions);
             } else {
                 $resolvedAction = $this->resolveAction($descriptor, $resolvedActions);
@@ -669,6 +762,10 @@ trait HasActions
 
             if ($descriptor['arguments'] !== []) {
                 $resolvedAction->mergeArguments($descriptor['arguments']);
+            }
+
+            if ($actionNestingIndex === 0) {
+                $this->refuseForeignRecordKey($descriptor, $resolvedAction);
             }
 
             $resolvedAction->nestingIndex($actionNestingIndex);
@@ -705,9 +802,13 @@ trait HasActions
             return null;
         }
 
+        // Security: a client names the method through mountAction()'s $name, so refuse before invoking any method of the host's contract (getMountedAction() resolves the stack that names it, and so recurses), any that needs an argument or any that does not declare an action.
+        if (method_exists(InteractsWithActions::class, $methodName)) {
+            return null;
+        }
+
         $methodReflection = new ReflectionMethod($this, $methodName);
 
-        // Security: a client names the method through mountAction()'s $name, so refuse before invoking any method that needs an argument or does not declare an action.
         if ($methodReflection->getNumberOfRequiredParameters() > 0) {
             return null;
         }
@@ -794,6 +895,16 @@ trait HasActions
     }
 
     public function getDefaultActionRelationship(Action $action): ?Relationship
+    {
+        return null;
+    }
+
+    public function getDefaultActionAuthorizationResponse(Action $action): ?AccessDecision
+    {
+        return null;
+    }
+
+    public function getDefaultActionIndividualRecordAuthorizationResponseResolver(Action $action): ?Closure
     {
         return null;
     }
@@ -892,11 +1003,44 @@ trait HasActions
             return null;
         }
 
-        if (is_object($record = $this->resolveMountedActionRecord($descriptor)) || filled($record)) {
-            $resolvedAction->record($record);
+        return $resolvedAction;
+    }
+
+    /**
+     * Refuses the record key a client sent for the stack's root frame when `resolveAction()` resolves it: a key that is
+     * no string or int, or that differs from the key the action mints, a key sent where it mints none included. A frame
+     * that sends no key passes, and a table's or a schema component's frame is its own resolver's.
+     *
+     * @param array{name: string, arguments: array<string, mixed>, context: array<string, mixed>} $descriptor
+     *
+     * @throws ActionNotResolvableException
+     */
+    private function refuseForeignRecordKey(array $descriptor, Action $action): void
+    {
+        $recordKey = $descriptor['context']['recordKey'] ?? null;
+
+        if ($recordKey === null || filled($descriptor['context']['schemaComponent'] ?? null) || $this->isTableActionDescriptor($descriptor)) {
+            return;
         }
 
-        return $resolvedAction;
+        // Security: an action outside a table or a schema takes no record from the client, whose key carries no checksum, so the key is only compared with the one the action mints from the record its host or its arguments gave it.
+        if (! is_string($recordKey) && ! is_int($recordKey)) {
+            throw new ActionNotResolvableException('The record key must be a string or an integer.');
+        }
+
+        $mintedRecordKey = $action->getContext()['recordKey'] ?? '';
+
+        if (! is_string($mintedRecordKey) || ((string) $recordKey !== $mintedRecordKey)) {
+            throw new ActionNotResolvableException(sprintf('Action [%s] does not belong to the record its key names.', $descriptor['name']));
+        }
+    }
+
+    /**
+     * @param array{name: string, arguments: array<string, mixed>, context: array<string, mixed>} $descriptor
+     */
+    private function isTableActionDescriptor(array $descriptor): bool
+    {
+        return $this->getActionsTableHostOrNull() !== null && filled($descriptor['context']['table'] ?? null);
     }
 
     /**
@@ -924,10 +1068,17 @@ trait HasActions
             ?? throw new ActionNotResolvableException("Action [{$descriptor['name']}] not found on table.");
 
         $recordKey = $descriptor['context']['recordKey'] ?? null;
+        $column = array_find(array_reverse($host->getTable()->getColumns()), static fn(Column $column): bool => $column->getAction() === $resolvedAction);
+        $isRecordAction = ($column instanceof Column) || in_array($resolvedAction, $host->getTable()->getFlatRecordActions(), true);
 
         if (filled($recordKey)) {
             if (! is_string($recordKey) && ! is_int($recordKey)) {
                 throw new ActionNotResolvableException('The record key must be a string or an integer.');
+            }
+
+            // Security: only a record or column action takes a record from the client, so a header, toolbar or bulk action keeps its record class as the voters' subject.
+            if (! $isRecordAction) {
+                throw new ActionNotResolvableException(sprintf('Action [%s] is not registered as a table record action.', $descriptor['name']));
             }
 
             $record = $host->getTableRecord((string) $recordKey);
@@ -937,9 +1088,17 @@ trait HasActions
             }
 
             $resolvedAction->getRootGroup()?->record($record) ?? $resolvedAction->record($record);
+
+            // Security: a column hidden from a user hides its action from that user too, at every resolution, so a stack mounted through it is refused once the column is hidden.
+            if (($column instanceof Column) && $column->record($record)->isHidden()) {
+                throw new ActionNotResolvableException(sprintf('Action [%s] belongs to a hidden table column.', $descriptor['name']));
+            }
+
+            $this->tableRowBoundAction = $resolvedAction;
+            $this->tableRowBoundRecordKey = $host->getTable()->getRecordKey($record);
         }
 
-        if (! filled($recordKey) && in_array($resolvedAction, $host->getTable()->getFlatRecordActions(), true)) {
+        if (! filled($recordKey) && $isRecordAction) {
             throw new ActionNotResolvableException(sprintf('Action [%s] is a record action of the table; name its record.', $descriptor['name']));
         }
 
